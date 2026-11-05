@@ -87,6 +87,20 @@ The `nativeclient` redirect URI is designed to be **intercepted by an embedded n
 - Field selectors: email `input[name="loginfmt"]`, password `input[name="passwd"]`, TOTP `input[name="otc"]`.
 - On NixOS, Playwright's bundled `chrome-headless-shell` fails (`libglib-2.0.so.0`); point it at a system Chromium via `CHROMIUM_PATH` (`resolveChromiumPath()`).
 - TOTP codes are single-use per 30s window — space retries past the window.
+- **MFA-registration interrupt (tenant campaign).** After a *successful* password + TOTP submit, the tenant can insert a
+  `pgid: "ConvergedProofUpRedirect"` interrupt at `…/common/SAS/ProcessAuth` — "Let's keep your account secure — We'll
+  help you set up another way to verify it's you" (`sErrorCode: 50203`, `fIsRegistrationCampaignInterrupt: true`,
+  `fIsFidoRegistrationCampaign: true`). No `?code=` ever fires, so the login hangs until the 45 s timeout and every
+  caller sees "Timed out waiting for auth code". The page's buttons are **not** KMSI's `#idSIButton9`: the skip link is
+  `#skipMfaRegistrationLink` (→ `…/common/resume?skipmfaregistration=1`) and the primary button is
+  `#idSubmit_ProofUp_Redirect`. Check `iRemainingAttemptsToSkipMfaRegistration` — when it is `0` the user has to
+  actually register the method; no automation can skip it, so a human has to clear it once.
+- **Refresh tokens die on Conditional Access sign-in frequency.** `acquireTokenSilent` starts failing with
+  `invalid_grant` / `subError: "token_expired"` and `AADSTS70043: The refresh token has expired or is invalid due to
+  sign-in frequency checks by conditional access … maximum allowed lifetime for this request is 2592000` (30 days from
+  the original interactive sign-in, not from the last silent refresh). Silent refresh then returns `null` forever; the
+  only recovery is a fresh interactive login. `getTokenSilent()` swallows this error — reproduce it by calling
+  `acquireTokenSilent` directly if the log only shows "Token refreshed silently" stopping.
 
 ---
 

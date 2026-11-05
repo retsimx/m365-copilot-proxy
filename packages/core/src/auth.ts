@@ -260,6 +260,174 @@ async function clickAccountTileIfPresent(page: any, email: string): Promise<bool
   }
 }
 
+// --- Post-credential AAD interrupts -----------------------------------------
+//
+// Between a SUCCESSFUL password/TOTP submit and the `…/oauth2/nativeclient?code=…`
+// redirect, AAD can insert extra pages. Unhandled, none of them ever produce a code,
+// so the login dies as "Timed out waiting for auth code" and every caller fails.
+//
+// Two are known live (§13/F47):
+//  1. "Stay signed in?" (KMSI)            → click `#idSIButton9` (Yes).
+//  2. MFA-registration campaign interrupt → `pgid: ConvergedProofUpRedirect` at
+//     `/common/SAS/ProcessAuth`, "Let's keep your account secure — We'll help you set
+//     up another way to verify it's you" (`sErrorCode: 50203`). Its skip link
+//     `#skipMfaRegistrationLink` ("Not now") lands on `/common/resume?skipmfaregistration=1`,
+//     which then shows a bare **"Continue"** page — both must be clicked through.
+//     The page's primary button is `#idSubmit_ProofUp_Redirect`: when it reads "Next"
+//     it opens the registration wizard, which only a human can finish, so we must NOT
+//     click it — we fail loudly instead of stalling out.
+
+export interface PostAuthPageState {
+  url: string;
+  /** "Not now" on the MFA-registration campaign interrupt. */
+  skipLinkVisible: boolean;
+  /** "Stay signed in?" → Yes (`#idSIButton9`). */
+  kmsiVisible: boolean;
+  /** The campaign interrupt's primary button (`#idSubmit_ProofUp_Redirect`). */
+  proofUpPrimaryVisible: boolean;
+  /** Its label — "Continue" is a harmless acknowledgement, "Next" starts registration. */
+  proofUpPrimaryLabel: string | null;
+  /** A bare "Continue" control (the page the skip link lands on). */
+  continueControlVisible: boolean;
+}
+
+export type PostAuthAction =
+  | "done"
+  | "skip-mfa"
+  | "continue"
+  | "kmsi"
+  | "register-required"
+  | "wait";
+
+/**
+ * Decision table for the interrupt loop. Exported and pure because the ORDERING is the
+ * load-bearing part: `#idSubmit_ProofUp_Redirect` shares the page with the skip link, so
+ * testing it first (or clicking it when it reads "Next") starts MFA registration and
+ * strands the login. Skip → Continue → KMSI → (Next = give up) → wait.
+ */
+export function nextPostAuthAction(state: PostAuthPageState): PostAuthAction {
+  if (state.url.includes("/oauth2/nativeclient")) return "done";
+  if (state.skipLinkVisible) return "skip-mfa";
+  if (state.continueControlVisible) return "continue";
+  if (state.kmsiVisible) return "kmsi";
+  if (state.proofUpPrimaryVisible) {
+    const label = (state.proofUpPrimaryLabel ?? "").trim().toLowerCase();
+    return label === "continue" ? "continue" : "register-required";
+  }
+  return "wait";
+}
+
+/** Raised when the tenant demands a NEW MFA method — nothing automated can finish it. */
+export const MFA_REGISTRATION_REQUIRED =
+  'Tenant requires MFA method registration ("Let\'s keep your account secure", AAD 50203 / ConvergedProofUpRedirect) ' +
+  'and "Not now" was not offered. A human must register an authentication method once for this account; ' +
+  "then the automated login works again. See login-debug/ for the captured page.";
+
+const POST_AUTH_DEADLINE_MS = 25_000;
+const MAX_INTERRUPT_ACTIONS = 8;
+
+const CONTINUE_SELECTORS = [
+  'input[type="submit"][value="Continue" i]',
+  'input[type="button"][value="Continue" i]',
+  'button:has-text("Continue")',
+];
+
+/** First visibly-rendered locator among `selectors`, or null. Never throws: a probe is
+ *  allowed to land mid-navigation (execution context destroyed) and that just means
+ *  "not visible yet". */
+async function firstVisible(page: any, selectors: string[]): Promise<any | null> {
+  for (const selector of selectors) {
+    try {
+      const locator = page.locator(selector).first();
+      if (await locator.isVisible()) return locator;
+    } catch {
+      // mid-navigation / detached node
+    }
+  }
+  return null;
+}
+
+async function readPostAuthState(page: any): Promise<PostAuthPageState> {
+  const skip = await firstVisible(page, ["#skipMfaRegistrationLink"]);
+  const kmsi = await firstVisible(page, ["#idSIButton9"]);
+  const proofUp = await firstVisible(page, ["#idSubmit_ProofUp_Redirect"]);
+  const cont = await firstVisible(page, CONTINUE_SELECTORS);
+
+  let proofUpPrimaryLabel: string | null = null;
+  if (proofUp) {
+    proofUpPrimaryLabel =
+      (await proofUp.getAttribute("value").catch(() => null)) ??
+      (await proofUp.innerText().catch(() => null));
+  }
+
+  return {
+    url: page.url(),
+    skipLinkVisible: !!skip,
+    kmsiVisible: !!kmsi,
+    proofUpPrimaryVisible: !!proofUp,
+    proofUpPrimaryLabel,
+    continueControlVisible: !!cont,
+  };
+}
+
+/**
+ * Click through the post-credential interrupt pages until the nativeclient redirect
+ * fires (or we run out of budget). The state is re-read after EVERY click, because the
+ * pages chain: "Not now" → `/resume?skipmfaregistration=1` → **"Continue"** → **"Stay
+ * signed in?"** → nativeclient. A single-shot handler gets stranded at the second hop,
+ * which is exactly how the 2026-11-05 outage looked.
+ *
+ * Throws `MFA_REGISTRATION_REQUIRED` when the only remaining path is a human
+ * registering a method — failing fast beats a 45 s stall.
+ */
+async function clearPostAuthInterrupts(page: any): Promise<void> {
+  const deadline = Date.now() + POST_AUTH_DEADLINE_MS;
+  let actions = 0;
+  let skips = 0;
+
+  while (Date.now() < deadline) {
+    const state = await readPostAuthState(page);
+    const action = nextPostAuthAction(state);
+    if (action === "done") return;
+    if (action === "wait") {
+      await page.waitForTimeout(250).catch(() => {});
+      continue;
+    }
+    if (++actions > MAX_INTERRUPT_ACTIONS) break;
+
+    if (action === "skip-mfa") {
+      skips++;
+      log.info(`MFA registration campaign — clicking "Not now" (${skips}/${MAX_INTERRUPT_ACTIONS})`);
+      const link = await firstVisible(page, ["#skipMfaRegistrationLink"]);
+      await link?.click({ timeout: 8000 }).catch(() => {});
+      await page.waitForLoadState("domcontentloaded").catch(() => {});
+      continue;
+    }
+
+    if (action === "continue") {
+      log.info('Post-auth interrupt — clicking "Continue"');
+      const button = await firstVisible(page, [...CONTINUE_SELECTORS, "#idSubmit_ProofUp_Redirect"]);
+      await button?.click({ timeout: 8000 }).catch(() => {});
+      await page.waitForLoadState("domcontentloaded").catch(() => {});
+      continue;
+    }
+
+    if (action === "kmsi") {
+      log.info("Step: stay-signed-in");
+      const yes = await firstVisible(page, ["#idSIButton9"]);
+      await yes?.click({ timeout: 8000 }).catch(() => {});
+      continue;
+    }
+
+    log.error(
+      "MFA registration interrupt — the tenant wants a new method registered and is not offering \"Not now\"",
+    );
+    throw new Error(MFA_REGISTRATION_REQUIRED);
+  }
+
+  log.info("Post-auth interrupts settled without a nativeclient redirect");
+}
+
 /**
  * Drive the Azure AD interactive login form using stored credentials + TOTP.
  * Each step is OPTIONAL: with a persistent profile (H-R3) a returning session is
@@ -306,15 +474,15 @@ async function driveAzureLogin(page: any, creds: Credentials): Promise<void> {
     log.info("Step: mfa skipped (SSO — no TOTP prompt)");
   }
 
-  // "Stay signed in?" — accepting it persists ESTSAUTHPERSISTENT into our profile,
-  // which is what makes the NEXT login SSO-silent + device-familiar. Best-effort.
-  log.info("Step: stay-signed-in");
-  try {
-    await page.locator("#idSIButton9:visible").click({ timeout: 8000 });
-  } catch {
-    // not shown
-  }
+  // Post-credential interrupts: "Stay signed in?" (accepting it persists
+  // ESTSAUTHPERSISTENT into our profile, which is what makes the NEXT login SSO-silent +
+  // device-familiar) and the tenant's MFA-registration campaign ("Not now" + "Continue").
+  // Best-effort for KMSI, fatal-by-design when only registration is left.
+  await clearPostAuthInterrupts(page);
 }
+
+/** Last per-attempt browser-login error — surfaced in the thrown message + cooldown. */
+let lastLoginFailure: string | null = null;
 
 /**
  * Acquire a token for the given scopes via a headless browser login.
@@ -382,20 +550,25 @@ async function runBrowserLogin(
       // redirects through with the code before (or without) any form step, so we must
       // not block on driveAzureLogin finishing. On the cold path its form-filling is
       // what produces the redirect. Either way the code arrives via `codePromise`.
-      const drive = driveAzureLogin(page, creds).catch((e: any) =>
-        log.info(`driveAzureLogin ended early: ${e?.message}`),
-      );
+      // A HARD driver failure (tenant demanding MFA registration) aborts the wait
+      // immediately instead of burning the full 45 s timeout.
+      const driveFailure = new Promise<never>((_, reject) => {
+        driveAzureLogin(page, creds).catch((e: any) => {
+          log.info(`driveAzureLogin ended early: ${e?.message}`);
+          reject(e);
+        });
+      });
 
       // Same uncancelled-loser caveat as the interactive path: clear the timer so a
       // fast login doesn't hold the event loop open for the rest of the window.
       let timer: ReturnType<typeof setTimeout> | undefined;
       const authCode = await Promise.race([
         codePromise,
+        driveFailure,
         new Promise<string>((_, rej) => {
           timer = setTimeout(() => rej(new Error("Timed out waiting for auth code")), 45000);
         }),
       ]).finally(() => clearTimeout(timer));
-      void drive; // fire-and-forget; context.close() below tears down any pending step
 
       const result = await app.acquireTokenByCode({
         code: authCode,
@@ -405,14 +578,19 @@ async function runBrowserLogin(
       });
       saveCache(app);
       log.info(`Browser login succeeded as ${result.account?.username}`);
+      lastLoginFailure = null;
       return result.accessToken;
     } catch (err: any) {
+      lastLoginFailure = err?.message ?? String(err);
       await capture(page, `attempt-${attempt}-fail`);
       log.error(`Browser login attempt ${attempt}/${attempts} failed: ${err.message}`);
-      if (attempt < attempts) {
+      // Retrying a registration demand is pointless and burns AAD sign-in attempts.
+      const fatal = err?.message === MFA_REGISTRATION_REQUIRED;
+      if (!fatal && attempt < attempts) {
         // Wait for a fresh TOTP window so the next code isn't a reused one.
         await new Promise((r) => setTimeout(r, 31_000));
       }
+      if (fatal) break;
     } finally {
       await context.close();
     }
@@ -439,11 +617,32 @@ export async function getTokenSilent(): Promise<string | null> {
   }
 }
 
+/**
+ * Browser logins are expensive, maximally bot-detectable (F25), and — when the tenant
+ * has moved the goalposts (CA expiry + an MFA-registration campaign) — guaranteed to
+ * fail until a human intervenes. Without this, every client retry spawns another
+ * Chromium + AAD sign-in, which is how you earn a smart-lockout. One failure parks the
+ * automated path for `M365_AUTH_FAILURE_COOLDOWN_SEC` (default 60s, 0 disables).
+ */
+let authFailure: { message: string; retryAt: number } | null = null;
+
+function authFailureCooldownMs(): number {
+  const raw = Number(process.env.M365_AUTH_FAILURE_COOLDOWN_SEC ?? 60);
+  return Number.isFinite(raw) && raw >= 0 ? Math.round(raw * 1000) : 60_000;
+}
+
 export async function loginAutomated(
   email: string,
   password: string,
   mfaSecret: string,
 ): Promise<string> {
+  const now = Date.now();
+  if (authFailure && now < authFailure.retryAt) {
+    const waitSec = Math.ceil((authFailure.retryAt - now) / 1000);
+    log.error(`Automated login suppressed for ${waitSec}s — last failure: ${authFailure.message}`);
+    throw new Error(authFailure.message);
+  }
+
   const app = getApp();
   log.info("Starting automated login...");
   const token = await runBrowserLogin(
@@ -453,10 +652,11 @@ export async function loginAutomated(
     1,
   );
   if (!token) {
-    throw new Error(
-      `Automated login failed — see artifacts in ${LOGIN_DEBUG_DIR}`,
-    );
+    const message = `Automated login failed — ${lastLoginFailure ?? "no usable token"}; see artifacts in ${LOGIN_DEBUG_DIR}`;
+    authFailure = { message, retryAt: Date.now() + authFailureCooldownMs() };
+    throw new Error(message);
   }
+  authFailure = null;
   return token;
 }
 

@@ -3573,3 +3573,46 @@ drift returns, restore a task-shaped anti-drift sentence before restoring the id
 Falsified if refusals persist with no capability claim and no tag-shaped delivery (look instead at
 the client's own persona line, e.g. "You are the SCM agent"), or if the guard scoping lets a real
 fabricated result block through (it must still match at line start).
+
+---
+
+### F47 — Silent refresh dies on Conditional Access sign-in frequency, and the tenant's MFA-registration campaign blocks the headless fallback 🟢 (2026-11-05)
+
+**Observation (production, 10.0.1.15).** From `2026-11-05T00:46:54Z` every request that needed a token ran the
+automated Playwright login, logged `Step: password` → `Step: mfa` → `Step: stay-signed-in`, then stalled and failed
+41 s later with `Browser login attempt 1/1 failed: Timed out waiting for auth code`. 33 such failures in 45 min, one
+per client retry (~51 s apart, same conversation `cid`). Everything before 00:39:58 was `Token refreshed silently`
+(15–1460/day for two weeks).
+
+**Two independent causes, both tenant-side.**
+
+1. *The refresh token is dead.* Calling `acquireTokenSilent` directly against the cached MSAL cache errors with
+   `invalid_grant` / `subError: token_expired` and
+   `AADSTS70043: … sign-in frequency checks by conditional access. The token was issued on 2026-08-19T03:20:05Z and
+   the maximum allowed lifetime for this request is 2592000` (30 days). `getTokenSilent()` swallows this into `null`,
+   so the log only shows silent refreshes *stopping* — no error line. The cached RT carries no `expires_on`, so MSAL
+   has no local signal either: it keeps trying, fails, and falls through to the browser.
+2. *The browser fallback cannot pass the new interrupt.* After password + TOTP succeed, AAD lands on
+   `pgid: ConvergedProofUpRedirect` at `/common/SAS/ProcessAuth`: "Let's keep your account secure — We'll help you set
+   up another way to verify it's you". Config in the captured HTML: `sErrorCode: 50203`,
+   `fIsRegistrationCampaignInterrupt: true`, `fIsFidoRegistrationCampaign: true`,
+   `iRemainingAttemptsToSkipMfaRegistration: 0`. No `?code=` navigation ever fires, so `runBrowserLogin` times out.
+   `driveAzureLogin` only knows the KMSI button (`#idSIButton9`); the interrupt's controls are
+   `#skipMfaRegistrationLink` / `#idSubmit_ProofUp_Redirect`, and the skip budget is already 0 — this one needs a
+   human to register the method.
+
+**Why the loop is self-sustaining.** `loginAutomated()` passes `attempts = 1`; the throw propagates to the handler, the
+client retries, `doGetToken()` calls `loginAutomated()` again. Nothing caches "auth is broken", so each retry costs a
+full Chromium launch + AAD sign-in (and is the most bot-detectable traffic we generate, F25) — smart-lockout risk for
+no benefit.
+
+**Fix / next steps.** (a) Operational: clear the campaign once as the human (register the method, or via Security Info),
+after which the headless login completes and the RT chain restarts. (b) Code: handle `ConvergedProofUpRedirect` in
+`driveAzureLogin` — click `#skipMfaRegistrationLink` when `iRemainingAttemptsToSkipMfaRegistration > 0`, otherwise fail
+fast with "interactive MFA registration required" instead of a 45 s timeout. (c) Code: cache auth failure and
+fail-fast (a cooldown like the throttle circuit breaker) so client retries cannot respawn browser logins.
+Promoted to `docs/m365-copilot-api.md` §2 (automated login quirks).
+
+**Falsified if** a fresh interactive login on the same account also lands on `ConvergedProofUpRedirect` *after* the
+registration campaign is satisfied, or if silent refresh recovers without a fresh interactive login once the RT is
+`AADSTS70043`-expired (i.e. if MSAL has some RT-rotation path that dodges CA SIF).
