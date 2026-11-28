@@ -3674,12 +3674,35 @@ unlimited Claude path.
 **Consequence for the model list.** Neither 5.5 nor 6.2 is unlimited, so the UI-parity pruning rule
 keeps both legacy tiers: `claude-sonnet-5` and `gpt-5.6*` stay alongside the new limited models.
 
-**The UI's "GPT-6" is a chat-class alias, not a deep-thinker.** `gpt-6` → `Gpt_6_Reasoning` is live
-(`DeepLeo`), but it **self-IDs as "GPT-5 chat model"** — exactly what the retired `Gpt_6_Astra` said —
-and emits no reasoning trace, while `gpt-5.6-think-deeper` self-IDs as GPT-5.6 *"with extended internal
-reasoning"*. Its quota is also **independent** of 6.2 Sol (`gpt-6` answered normally while
-`gpt-6.2-sol` was returning `403 exhausted`). So "GPT-6" in the picker is a fast chat entry, not a
-replacement for the 5.6 reasoning tier.
+**The UI's "GPT-6" is a chat-behaviour alias, not a deep-thinker.** `gpt-6` → `Gpt_6_Reasoning` is live
+(`DeepLeo`) and **uncapped** (93 consecutive turns, no exhaustion; quota independent of 6.2 Sol), but it
+**self-IDs as "GPT-5 chat model"** — exactly what the retired `Gpt_6_Astra` said — and emits **no
+reasoning trace** in 0/10 turns, while `gpt-5.6-think-deeper` self-IDs as GPT-5.6 *"with extended
+internal reasoning"* and emits a visible trace summary.
+
+**But the missing trace is NOT evidence of less compute (measured 2026-11-28).** An earlier claim that
+`gpt-6` was ~6× faster was wrong: that gap was the new-session stagger (`paceNewSessionStart`, ~150 s
+token refill) because each probe used a fresh conversation, plus GCRA queueing. Re-measured with reused
+sessions and with **wire latency derived from the proxy log** (`WS send` → first `WS recv`, pairing
+`clientCorrelationId` with `requestId`, so queue wait is excluded):
+
+| | first token (median) | completion (median) |
+|---|---|---|
+| `gpt-6` | 0.32–0.59 s | 8.6–13.3 s |
+| `gpt-5.6-think-deeper` | 0.34–0.37 s | 7.3–13.2 s |
+
+No meaningful gap — if anything 5.6 starts emitting sooner. On 10 hard, novel, machine-verified
+problems (grid-path DP, 4×7 domino tilings, `3^1234567 mod 1e9+7`, a 2000-term recurrence, bounded
+compositions, inclusion–exclusion, `(1!+…+100!) mod 13`, consecutive-free subsets, a 14-digit product,
+and a false-premise seating puzzle) the score was **5.6: 10/10, gpt-6: 9/10**; the single miss was
+gpt-6 finding only 3 of 4 solutions to the false-premise puzzle and asserting completeness. So they are
+**near-equivalent one-shot reasoners**; the trace difference is presentation, and whether gpt-6 is worse
+at *agentic* work is still open — that needs `scripts/bench/`, not arithmetic.
+
+**Method note for future latency claims.** Client-observed turn time is dominated by the governor, so
+it must never be compared across models unless both used a reused session (delta turns bypass the
+stagger) and/or the number is taken from the log as `recv − send`. Scripts:
+`scripts/proxy-wire-latency.mjs` + `scripts/wire-latency-from-log.py`.
 
 **Why it matters.** Premium UI models are metered; picking one for a long agent loop burns the day's
 allowance in ~40–80 turns. The unlimited workhorses (Sonnet 5, GPT-5.6) remain the correct default for
