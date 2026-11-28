@@ -22,10 +22,53 @@ describe("GPT-5.6 and GPT-6 model routing", () => {
     expect(getToneForModel("custom-5.6-model")).toBe("Gpt_5_6_Reasoning");
   });
 
-  it("maps GPT-6 aliases to Gpt_6_Astra", () => {
-    expect(getToneForModel("gpt-6")).toBe("Gpt_6_Astra");
+  it("maps the UI's GPT-6 entry to the live Gpt_6_Reasoning tone", () => {
+    // Gpt_6_Astra served "GPT-6" until 2026-11; it is now hard-rejected while
+    // Gpt_6_Reasoning is live (verified via contentOrigin DeepLeo).
+    expect(getToneForModel("gpt-6")).toBe("Gpt_6_Reasoning");
+  });
+
+  it("keeps the historical Astra alias on the Astra tone", () => {
     expect(getToneForModel("gpt-6-astra")).toBe("Gpt_6_Astra");
     expect(getToneForModel("astra")).toBe("Gpt_6_Astra");
+  });
+
+  it("maps GPT-6.2 Sol variants to Gpt_62_Sol_Reasoning", () => {
+    expect(getToneForModel("gpt-6.2-sol")).toBe("Gpt_62_Sol_Reasoning");
+    expect(getToneForModel("gpt-6.2-sol-reasoning")).toBe("Gpt_62_Sol_Reasoning");
+    expect(getToneForModel("gpt-62-sol")).toBe("Gpt_62_Sol_Reasoning");
+    expect(getToneForModel("sol-6.2")).toBe("Gpt_62_Sol_Reasoning");
+    // bare / unversioned "sol" and 6.1 must stay on the 6.1 tone
+    expect(getToneForModel("sol")).toBe("Gpt_61_Sol_Reasoning");
+    expect(getToneForModel("gpt-6.1-sol")).toBe("Gpt_61_Sol_Reasoning");
+  });
+});
+
+describe("raw tone passthrough", () => {
+  it("passes an arbitrary tone string through verbatim", () => {
+    expect(getToneForModel("tone:Gpt_62_Sol_Reasoning")).toBe("Gpt_62_Sol_Reasoning");
+    expect(getToneForModel("tone:Claude_Sonnet")).toBe("Claude_Sonnet");
+  });
+
+  it("preserves the case of the raw tone", () => {
+    expect(getToneForModel("tone:Gpt_62_Sol_Reasoning")).toBe("Gpt_62_Sol_Reasoning");
+    expect(getToneForModel("tone:gpt_62_sol_reasoning")).toBe("gpt_62_sol_reasoning");
+    expect(getToneForModel("tone:Claude_Sonnet")).not.toBe("claude_sonnet");
+  });
+
+  it("still resolves normal model names through the existing mapping", () => {
+    expect(getToneForModel("gpt-5.6")).toBe("Gpt_5_6_Reasoning");
+    expect(getToneForModel("claude-sonnet-5")).toBe("Claude_Sonnet_5");
+    expect(getToneForModel("m365-copilot")).toBe("magic");
+  });
+
+  it("falls back to the default tone when the prefix carries no tone", () => {
+    expect(getToneForModel("tone:")).toBe(getToneForModel("m365-copilot"));
+    expect(getToneForModel("tone:")).toBe("magic");
+  });
+
+  it("never advertises tone:-prefixed entries as models", () => {
+    expect(getAvailableModels().filter((m) => m.startsWith("tone:"))).toEqual([]);
   });
 });
 
@@ -74,5 +117,8 @@ describe("Claude model routing", () => {
     expect(available).toContain("claude-opus-5.5");
     expect(available).toContain("claude-5.5-opus");
     expect(available).toContain("opus-5.5");
+
+    expect(available).toContain("gpt-6.2-sol");
+    expect(available).toContain("gpt-62-sol");
   });
 });

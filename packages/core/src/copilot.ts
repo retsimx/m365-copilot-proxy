@@ -43,11 +43,23 @@ const MODEL_TONES: Record<string, string> = {
   "gpt-5.6-chat": "Gpt_5_6_Chat",
   "5.6": "Gpt_5_6_Reasoning",
 
-  // GPT-6 Astra (live-validated 2026-09-08; routes DeepLeo reasoning pipeline).
-  // Note: `Gpt_6_Reasoning` is registered-but-dead (deflects via BotConnection),
-  // so the working GPT-6 tone is `Gpt_6_Astra`, not the generic `*_Reasoning`.
-  "gpt-6": "Gpt_6_Astra",
+  // GPT-6 (the web UI's "GPT-6" entry). The tone under this name rotated:
+  // `Gpt_6_Astra` served it from 2026-09 → but is now hard-rejected
+  // (`502 Failed to invoke 'Chat'`, 2026-11-28), while `Gpt_6_Reasoning` — long
+  // recorded as BotConnection-dead — is live and holds thread context.
+  "gpt-6": "Gpt_6_Reasoning",
+  // Historical alias for the old Astra tone. Kept because the tone string is
+  // still meaningful for probing, but it is DEAD upstream as of 2026-11-28.
   "gpt-6-astra": "Gpt_6_Astra",
+  "astra": "Gpt_6_Astra",
+
+  // GPT-6.2 Sol reasoning — the web UI's "GPT-6.2 Sol". Live 2026-11-28 (DeepLeo).
+  // Exact spelling only: digits run together and `_Reasoning` is mandatory
+  // (`Gpt_6_2_Sol_Reasoning` / `Gpt_62_Sol` / `Gpt_62_Sol_Chat` are all rejected).
+  "gpt-6.2-sol": "Gpt_62_Sol_Reasoning",
+  "gpt-6.2-sol-reasoning": "Gpt_62_Sol_Reasoning",
+  "gpt-62-sol": "Gpt_62_Sol_Reasoning",
+  "sol-6.2": "Gpt_62_Sol_Reasoning",
 
   // GPT-6.1 Sol reasoning — limited/premium tone, same handshake-gated class as
   // Claude_Opus: needs the Premium/OfficeWebPaidCopilot connection (now the default).
@@ -73,14 +85,29 @@ const MODEL_TONES: Record<string, string> = {
 };
 
 export function getToneForModel(model: string): string {
+  // RE/probe escape hatch: `tone:<raw>` routes an arbitrary tone string straight
+  // through the proxy (so governance, pacing and accounting still apply) instead
+  // of widening MODEL_TONES for every experimental tone. NOT a user-facing model:
+  // getAvailableModels() stays keyed off MODEL_TONES, so nothing is advertised.
+  // An empty `tone:` falls through to normal model resolution (never an empty tone).
+  if (model.startsWith("tone:")) {
+    const raw = model.slice("tone:".length);
+    if (raw.length > 0) return raw;
+  }
   const exact = MODEL_TONES[model];
   if (exact) return exact;
   if (/(^|[_-])5\.6([_-]|$)/i.test(model) || /^gpt-?5\.6/i.test(model)) {
     if (/quick|chat/i.test(model)) return "Gpt_5_6_Chat";
     return "Gpt_5_6_Reasoning";
   }
-  if (/sol/i.test(model)) return "Gpt_61_Sol_Reasoning";
-  if (/astra/i.test(model) || /^gpt-?6/i.test(model)) return "Gpt_6_Astra";
+  // Version-aware Sol routing: 6.2 Sol and 6.1 Sol are different tones, and the
+  // old bare `/sol/i` catch-all silently sent 6.2 requests to the 6.1 tone.
+  if (/sol/i.test(model)) {
+    if (/(^|[^0-9])6[._-]?2([^0-9]|$)/.test(model) || /^gpt-?62/i.test(model)) return "Gpt_62_Sol_Reasoning";
+    return "Gpt_61_Sol_Reasoning";
+  }
+  if (/astra/i.test(model)) return "Gpt_6_Astra";
+  if (/^gpt-?6(\.\d)?($|[^0-9])/i.test(model)) return "Gpt_6_Reasoning";
   if (/opus/i.test(model)) return "Claude_Opus";
   if (/(^|[_-])5([_-]|$)/i.test(model) && /sonnet/i.test(model)) return "Claude_Sonnet_5";
   if (/^claude/i.test(model) || /sonnet/i.test(model)) return "Claude_Sonnet";
