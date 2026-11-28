@@ -195,7 +195,9 @@ There is no `model` parameter. The `tone` string on the chat message picks the m
 | `claude-opus-5.5` / `opus-5.5` / `claude-opus` | `Claude_Opus` | Real Anthropic Claude Opus 4.8 (Sonnet/Opus 5.5 in UI; live-validated 2026-10 on DeepLeo with Premium/PaidCopilot handshake) |
 | `gpt-5.6-think-deeper` / `gpt-5.6` | `Gpt_5_6_Reasoning` | GPT-5.6 Think deeper reasoning model |
 | `gpt-5.6-quick` / `gpt-5.6-chat` | `Gpt_5_6_Chat` | GPT-5.6 Quick chat model (live-validated 2026-10) |
-| `gpt-6-astra` | `Gpt_6_Astra` | live 2026-09-08; **2026-09-30:** self-IDs as GPT-5 chat, no reasoning trace, no GPT-6 tone exposed in the M365 UI — likely a GPT-5-class **chat** alias; **not** a reasoning upgrade (hypotheses §18) |
+| `gpt-6-astra` | `Gpt_6_Astra` | live 2026-09-08; **2026-09-30:** self-IDs as GPT-5 chat, no reasoning trace, no GPT-6 tone exposed in the M365 UI — likely a GPT-5-class **chat** alias; **not** a reasoning upgrade (hypotheses §18). **DEAD 2026-11-28:** now hard-rejected (`502 Failed to invoke 'Chat'`, ~1.8 s / 0.3 s) — do not map `gpt-6` here. |
+| `gpt-6` (generic reasoning) | `Gpt_6_Reasoning` | **Live 2026-11-28** (`DeepLeo`, n=2, holds thread context). Long documented as BotConnection-dead; that note is stale — Microsoft re-enabled it around the 6.2 Sol rollout. **Self-IDs as "GPT-5 chat model"** (the same self-ID the old `Gpt_6_Astra` gave) and shows no reasoning trace, so treat it as a **fast chat-class alias**, not a deep-thinker. Quota is **separate** from 6.2 Sol (`gpt-6` answered while `gpt-6.2-sol` was returning `403 exhausted`). |
+| `gpt-6.2-sol` | `Gpt_62_Sol_Reasoning` | **Live 2026-11-28** (`DeepLeo`, n=2). Exact spelling: digits run together (`62`) and `_Reasoning` is mandatory — `Gpt_6_2_Sol_Reasoning`, `Gpt_62_Sol`, `Gpt_6_2_Sol`, `Gpt_6_2_Reasoning`, `Gpt_62_Sol_Chat` are all hard-rejected (no chat variant exists). This is the "GPT-6.2 Sol" entry in the web UI. |
 | `gpt-6.1-sol` / `gpt-6.1-sol-reasoning` / `sol` | `Gpt_61_Sol_Reasoning` | GPT-6.1 Sol reasoning (2026-10). Limited/premium tone — same handshake-gated class as `Claude_Opus`; requires the `Premium`/`OfficeWebPaidCopilot` connection (proxy default). |
 | `gpt-5.5` / `gpt-5.5-quick` | `Gpt_5_5_Chat` | current GPT generation |
 | `gpt-5.5-think-deeper` | `Gpt_5_5_Reasoning` | **recommended for tool calling** (paired with fenced/shell routing) |
@@ -219,6 +221,13 @@ Mapping lives in `MODEL_TONES` (`copilot.ts`). `*_Reasoning` tones take 10–30s
 That third state is the trap: **"didn't error" is not sufficient to conclude a tone works.** `Gpt_6_Reasoning` sits there right now — accepted by the schema, but deflecting via `BotConnection` with canned apologies. Note that `Claude_Opus` was previously thought to be dead, but was discovered in October 2026 to be gated on the handshake: sending `licenseType: "Starter"` caused an upstream `InternalError` fallback to `BotConnection`, whereas updating the connection parameters to `licenseType: "Premium"` and `scenario: "OfficeWebPaidCopilot"` completely unlocked full **Claude Opus 4.8** on `DeepLeo`. Require `DeepLeo` before mapping anything.
 
 GPT-6 follows the same pattern: `Gpt_6_Astra` is live (`DeepLeo`, correct answers), while `Gpt_6_Reasoning` is registered-but-dead (canned "wasn't able to respond" via `BotConnection`) and `Gpt_6_Chat` / `Gpt_6_Quick` / `Gpt_6_Astra_*` are rejected outright (2026-09-08). So the only working GPT-6 tone is `Gpt_6_Astra`.
+
+> **Re-verified 2026-11-28 — the GPT-6 family rotated.** `Gpt_6_Astra` is now **hard-rejected**
+> (`502 Failed to invoke 'Chat'`, deterministic and fast), while `Gpt_6_Reasoning` is **live**
+> (`DeepLeo`, n=2, coherent follow-up on the same thread). `Gpt_5_6_Chat` — recorded above as
+> registered-but-dead — is also **live** now. So the 2026-09-08 reading is stale for the current
+> account: check `contentOrigin` before trusting any "dead tone" note. Separately, the new
+> `Gpt_62_Sol_Reasoning` tone (GPT-6.2 Sol) is live and is the only spelling accepted for it.
 
 Rejected on test: `Anthropic_Claude`, `Claude_Haiku`, `Claude_3_7_Sonnet`. Accepted-but-NOT-Claude: `Claude_Reasoning` (self-IDs as GPT-5 — don't use). New tones still appear by pattern (`Gpt_5_N_{Quick,Reasoning}`, `Claude_*`).
 
@@ -262,6 +271,33 @@ code_interpreter_interactive_charts, code_interpreter_matplotlib_patching
 > Microsoft's runtime intercepts that XML and dispatches to the named sandbox tool (`bash_tool` → `whoami` → `oai`). A non-registered name (e.g. `bash`) returns `NO CONTENT AVAILABLE` — it is *not* routed to the harness. **Only the proxy's fenced ```` ```bash ```` block reaches the harness** (the user's real machine). So the model faces **two competing tool surfaces** — Microsoft's XML/sandbox tools and the proxy's fenced calls — and the fix is prompt-level: the framing **names** Microsoft's tools *and* the XML format and directs the model to the fenced calls only. See [`prompt-engineering.md`](prompt-engineering.md), `hypotheses.md` §23 F23a.
 >
 > **The sandbox is unavoidable — do not deny it (2026-10-21).** The model can and does check the framing against its own tool list; a claim that it *has hands on the user's machine* is falsified by that check and is read as a prompt injection (`hypotheses.md` F46). State the relationship instead: the model drafts, the person runs, the result comes back. Name the native tools only to disqualify them ("they run elsewhere — wrong tool for this task"), never to forbid them or to assert they do not exist.
+
+### Per-model daily allowances (measured 2026-11-28)
+
+The premium models the web UI now leads with are **metered per day**, not unlimited. Measured by a
+governed saturation run (`scripts/proxy-quota-saturation.mjs`: one growing conversation per model,
+one-word replies, ~30 s/turn through the governor) plus a Sep 30 → Nov 27 log replay:
+
+| Model (tone) | Daily cap | Evidence |
+|---|---|---|
+| `gpt-6.2-sol` (`Gpt_62_Sol_Reasoning`) | **38 messages** | live: 38 × `DeepLeo` `200`, then `403 model_exhausted` (conversation 41/600) |
+| `claude-sonnet-5.5` (`Claude_Sonnet`) | **78 messages** | live: 78 × `DeepLeo`, then `403` (81/600). Log replay reproduces 71–83 on Nov 15/17/21 |
+| `claude-opus-5.5` (`Claude_Opus`) | **39 messages** | live: 39 × `DeepLeo`, then `403` (42/600). Log replay: 35–41 |
+| `claude-sonnet-5` (`Claude_Sonnet_5`) | **none observed** | 1,213–1,261 turns/day across multiple days; "exhausted" markers clear after the 1 h TTL |
+| `gpt-5.6` (`Gpt_5_6_Reasoning`) | **none observed** | 1,336 turns in one day, 0 exhaustion in ~18.6 k turns |
+| `gpt-6` (`Gpt_6_Reasoning`) | **not measured** | chat-class alias (self-IDs as GPT-5 chat); cap run cancelled as not worth the quota. Quota is independent of 6.2 Sol. || `gpt-6.1-sol` (`Gpt_61_Sol_Reasoning`) | ~40 suspected | sparse log totals (30–49/day, exhausted at 34 and 41) |
+
+How the cap presents: the model simply returns **empty replies**; after the proxy's `MAX_RETRIES`
+quick retries it marks the model exhausted and returns a non-retryable **`403 model_exhausted`**
+(§ handler, F40). Nothing in the signal says "daily" — the timing does. Microsoft's UI copy for the
+Claude case (F40) says *"Sonnet access used for today… You can use Sonnet again tomorrow."* Reset
+granularity is unresolved (calendar day vs rolling 24 h); all observed resets are ≥ 2 days apart.
+
+> **There is no Opus 5.0 tone.** `Claude_Opus` is the only Opus engine; the pre-5.5 generation was
+> **Opus 4.8** under that same tone. A 2026-11-28 sweep of `Claude_Opus_5`, `Claude_Opus_5_Reasoning`,
+> `Claude_Opus_48`, `Claude_Opus_4_8`, `Claude_Opus_Chat` and `Claude_Opus_5_5` hard-rejected **all six**
+> (`502 Failed to invoke 'Chat'`), i.e. `Claude_Opus` was *upgraded in place* to 5.5 and took the cap
+> with it. The unlimited Claude path is therefore **Sonnet 5** (`Claude_Sonnet_5`), not any Opus.
 
 ---
 

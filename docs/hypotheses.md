@@ -3616,3 +3616,79 @@ Promoted to `docs/m365-copilot-api.md` §2 (automated login quirks).
 **Falsified if** a fresh interactive login on the same account also lands on `ConvergedProofUpRedirect` *after* the
 registration campaign is satisfied, or if silent refresh recovers without a fresh interactive login once the RT is
 `AADSTS70043`-expired (i.e. if MSAL has some RT-rotation path that dodges CA SIF).
+
+---
+
+### F48 — Per-model daily allowances: 6.2 Sol ≈ 38, Sonnet 5.5 ≈ 78, Opus 5.5 ≈ 39; Sonnet 5 and GPT-5.6 unlimited 🟢 (2026-11-28)
+
+**Question.** Do `claude-sonnet-5.5`, `claude-opus-5.5` and the new `gpt-6.2-sol` have daily/weekly
+allowances, or are they unlimited like the models they replaced in the web UI?
+
+**Method (no upstream turns).** Streamed every `[handler] Chat completion: model=<X>` line out of the
+production `debug.log*` on `10.0.1.15` (Sep 30 → Nov 27) and counted per-model turns in the trailing
+60 m, the calendar day, and the trailing 24 h / 7 d before every `Model '<X>' is marked exhausted`
+event. ~19.5k turns parsed across `/tmp/turns-{oct16,oct,nov}.tsv`.
+
+**Caveat that makes the naive count wrong.** The `is marked exhausted` line is only written on the
+*next request* after a model is marked (1 h TTL short-circuit); a model that exhausts and is then
+abandoned logs nothing. Worse, `model_exhausted` is the proxy's blunt "3 consecutive empty replies"
+heuristic — so **low-count events are transient upstream empties, not quota**. Only the repeated
+high-count clusters are evidence.
+
+**Findings.**
+
+| Model | Evidence | Reading |
+|---|---|---|
+| `claude-sonnet-5.5` (`Claude_Sonnet`) | 115–964 turns/day through Oct 15 with no cap. From Oct 16 every busy day terminates at **71–83**, and on the three clean November days the day total *equals* the count at the event (81/81, 81/81, 71/71) — it never resumes. | **per-day cap ≈ 70–85 turns**, introduced ~2026-10-16 |
+| `claude-opus-5.5` (`Claude_Opus`) | Nov 15 = 39, Nov 17 = 41, Nov 21 = 35, all exhausted with no later turns. | **per-day cap ≈ 35–41 turns** |
+| `claude-sonnet-5` (`Claude_Sonnet_5`) | Exhaustion markers at 55/358/539 but it **keeps serving after the TTL** — 1,213 and 1,261 turns/day. | **no hard daily cap**; markers are transient empties |
+| `gpt-5.6` (`Gpt_5_6_Reasoning`) | 1,336 turns in one day, 0 exhaustion in ~18.6k turns. | effectively **unlimited** |
+| `61sol` (`Gpt_61_Sol_Reasoning`) | Daily totals 30–49; exhausted at 34 and 41. | possibly **~40/day**, sample too sparse to call |
+
+Reset granularity is unresolved (calendar day vs rolling 24 h): all three observed resets are ≥2 days
+apart. Microsoft's own UI copy for the Claude case (captured in F40) is *"Sonnet access used for
+today… You can use Sonnet again tomorrow"* — daily, and the closest thing to an upstream statement.
+
+**Live confirmation run (2026-11-28, governed, proxy-routed).**
+`scripts/proxy-quota-saturation.mjs` — one growing conversation per model, one-word replies, ~30 s/turn
+through the governor, 250-turn ceiling — reproduced the caps exactly:
+
+| Model (tone) | Live result | Conversation counter |
+|---|---|---|
+| `gpt-6.2-sol` (`Gpt_62_Sol_Reasoning`) | 38 × `DeepLeo` `200`, then `403 model_exhausted` | 41/600 |
+| `claude-sonnet-5.5` (`Claude_Sonnet`) | 78 × `DeepLeo`, then `403` | 81/600 |
+| `claude-opus-5.5` (`Claude_Opus`) | 39 × `DeepLeo`, then `403` | 42/600 |
+
+All three stopped mid-conversation with no `PerUserThrottled`/`PerScenarioThrottled` frame and the
+circuit breaker unarmed — this is a **per-model entitlement**, not an account rate limit. A separate
+insider datapoint (38 messages for 6.2 Sol in the web UI) matches the proxy measurement, confirming
+the meter is **message-based, not token-based**.
+
+**There is no Opus 5.0 tone to test.** `Claude_Opus` is the only Opus engine; the pre-5.5 generation
+was Opus 4.8 under that same tone. A sweep of `Claude_Opus_5`, `Claude_Opus_5_Reasoning`,
+`Claude_Opus_48`, `Claude_Opus_4_8`, `Claude_Opus_Chat`, `Claude_Opus_5_5` hard-rejected all six
+(`502 Failed to invoke 'Chat'`) — `Claude_Opus` was upgraded in place to 5.5 and absorbed the cap.
+So the "keep 5.0 if 5.5 is limited" rule resolves to **keep Sonnet 5** (`Claude_Sonnet_5`), the only
+unlimited Claude path.
+
+**Consequence for the model list.** Neither 5.5 nor 6.2 is unlimited, so the UI-parity pruning rule
+keeps both legacy tiers: `claude-sonnet-5` and `gpt-5.6*` stay alongside the new limited models.
+
+**The UI's "GPT-6" is a chat-class alias, not a deep-thinker.** `gpt-6` → `Gpt_6_Reasoning` is live
+(`DeepLeo`), but it **self-IDs as "GPT-5 chat model"** — exactly what the retired `Gpt_6_Astra` said —
+and emits no reasoning trace, while `gpt-5.6-think-deeper` self-IDs as GPT-5.6 *"with extended internal
+reasoning"*. Its quota is also **independent** of 6.2 Sol (`gpt-6` answered normally while
+`gpt-6.2-sol` was returning `403 exhausted`). So "GPT-6" in the picker is a fast chat entry, not a
+replacement for the 5.6 reasoning tier.
+
+**Why it matters.** Premium UI models are metered; picking one for a long agent loop burns the day's
+allowance in ~40–80 turns. The unlimited workhorses (Sonnet 5, GPT-5.6) remain the correct default for
+long sessions, and the proxy's `403 model_exhausted` + 1 h TTL short-circuit is what keeps a client from
+retrying into the wall.
+
+**Falsified if** a fresh, rested saturation run drives `claude-sonnet-5.5` past ~100 turns, or
+`claude-opus-5.5` past ~60, without an exhaustion — that would mean the mid-October allowances were
+withdrawn.
+
+**Evidence paths.** `.agents/results/result-general-log-archaeology-session-20261128-001314-7e38.md`;
+raw per-turn TSVs and `/tmp/log-arch*.py` on `10.0.1.15`.
